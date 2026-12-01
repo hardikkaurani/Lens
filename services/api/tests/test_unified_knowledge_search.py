@@ -82,10 +82,15 @@ def auto_auth_search_client():
         headers = kwargs.get("headers")
         if headers is None:
             headers = {}
-        if isinstance(headers, dict) and "Authorization" not in headers:
+        if isinstance(headers, dict):
             headers = dict(headers)
-            user = get_or_create_search_user()
-            headers.update(auth_headers(user))
+            skip_auth = headers.pop("X-Skip-Auto-Auth", None)
+            explicit_none = ("Authorization" in headers and headers["Authorization"] is None)
+            if explicit_none:
+                headers.pop("Authorization", None)
+            if not skip_auth and not explicit_none and "Authorization" not in headers:
+                user = get_or_create_search_user()
+                headers.update(auth_headers(user))
             kwargs["headers"] = headers
         orig_init(self, *args, **kwargs)
 
@@ -217,6 +222,7 @@ async def test_unified_search_returns_both_captures_and_github_activities() -> N
     # 1. Create a Capture note
     async with AsyncSessionLocal() as session:
         cap = Capture(
+            user_id=get_or_create_search_user().id,
             source_type=SourceType.TEXT,
             title="Database Connection Pooling Architecture",
             content="Async database connection pooling with asyncpg and postgresql",
@@ -305,9 +311,10 @@ async def test_unified_search_source_type_filters() -> None:
 
     # Ingest text note, url capture, PR, issue, and commit
     async with AsyncSessionLocal() as session:
-        c_text = Capture(source_type=SourceType.TEXT, title="Auth Token Notes", content="Managing auth tokens securely")
+        search_user_id = get_or_create_search_user().id
+        c_text = Capture(user_id=search_user_id, source_type=SourceType.TEXT, title="Auth Token Notes", content="Managing auth tokens securely")
         session.add(c_text)
-        c_url = Capture(source_type=SourceType.URL, original_url="https://example.com/auth", title="Auth Specs", content="OAuth tokens guide")
+        c_url = Capture(user_id=search_user_id, source_type=SourceType.URL, original_url="https://example.com/auth", title="Auth Specs", content="OAuth tokens guide")
         session.add(c_url)
         await session.commit()
         await session.refresh(c_text)
@@ -600,7 +607,7 @@ async def test_unified_search_degraded_semantic_fallback() -> None:
 
     # Ingest capture and activity
     async with AsyncSessionLocal() as session:
-        cap = Capture(source_type=SourceType.TEXT, title="Lexical Fallback Architecture", content="Testing graceful degraded fallback")
+        cap = Capture(user_id=get_or_create_search_user().id, source_type=SourceType.TEXT, title="Lexical Fallback Architecture", content="Testing graceful degraded fallback")
         session.add(cap)
         await session.commit()
         await session.refresh(cap)
@@ -736,6 +743,7 @@ async def test_unified_search_transaction_savepoint_isolation_and_distinct_degra
 
     async with AsyncSessionLocal() as session:
         cap = Capture(
+            user_id=get_or_create_search_user().id,
             source_type=SourceType.TEXT,
             title="PostgreSQL Savepoints Guide",
             content="PostgreSQL transaction savepoints and recovery guide.",
@@ -817,6 +825,7 @@ async def test_unified_search_calibrated_cross_source_ranking() -> None:
     cap_embed = await test_provider.embed_text("Database Connection Pooling architecture")
     async with AsyncSessionLocal() as session:
         cap = Capture(
+            user_id=get_or_create_search_user().id,
             source_type=SourceType.TEXT,
             title="Database Connection Pooling Architecture",
             content="Database Connection Pooling architecture and pool sizing.",
@@ -900,3 +909,21 @@ async def test_unified_search_calibrated_cross_source_ranking() -> None:
         assert exact_cap_data["results"][0]["result_kind"] == "capture"
         assert exact_cap_data["results"][0]["capture_id"] == str(cap.id)
         assert exact_cap_data["results"][0]["best_score"] == 1.0
+
+
+@pytest.mark.asyncio
+async def test_unified_search_unauthenticated_request_rejected_with_401() -> None:
+    """Task 3 (P1) Authentication Regression Test: Verify unauthenticated requests to GET /search return HTTP 401."""
+    await prepare_test_env()
+    transport = httpx.ASGITransport(app=app)
+    # Bypass auto-auth fixture using explicit X-Skip-Auto-Auth header
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://test",
+        headers={"X-Skip-Auto-Auth": "true"},
+    ) as client:
+        resp = await client.get("/search", params={"q": "Database"})
+        assert resp.status_code == 401, f"Expected 401 Unauthorized for unauthenticated request, got {resp.status_code}"
+        assert resp.headers.get("www-authenticate") == "Bearer"
+        assert resp.json().get("detail") == "Authentication credentials were not provided."
+
