@@ -1,0 +1,43 @@
+# Git & VCS
+.git
+.gitignore
+.github
+
+# Python virtualenvs & caches
+.venv
+services/api/.venv
+venv
+__pycache__
+*.py[cod]
+*$py.class
+.pytest_cache
+.mypy_cache
+.ruff_cache
+
+# Node / Next.js / Mobile
+apps/web/node_modules
+apps/web/.next
+apps/web/out
+apps/mobile
+
+# Secrets & local environment files (CRITICAL)
+.env
+.env.*
+*.env
+*.local
+*.pem
+*.key
+*.cert
+*.crt
+*.pfx
+*.p12
+
+# Docs, reports, tests, and developer artifacts
+docs
+reports
+comment_patch.json
+services/api/tests
+*.log
+logs/
+.vscode
+.idea
