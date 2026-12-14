@@ -53,6 +53,16 @@ from worker.pdf_extractor import (
 
 logger = logging.getLogger(__name__)
 
+TRANSIENT_PROCESSOR_ERRORS = (
+    FetchTimeoutError,
+    EmbeddingTimeoutError,
+    EmbeddingProviderError,
+    StorageConnectionError,
+    TimeoutError,
+    ConnectionError,
+    OSError,
+)
+
 
 def sanitize_error_message(exc: Exception) -> str:
     """Produce a safe, client-facing error description without stack traces or sensitive details."""
@@ -96,6 +106,8 @@ async def process_url_capture(
     session_factory=AsyncSessionLocal,
     allow_localhost: bool = False,
     embedding_provider: Optional[EmbeddingProvider] = None,
+    raise_on_transient: bool = False,
+    expected_updated_at: Optional[datetime] = None,
 ) -> bool:
     """Fetch, extract, chunk, generate embeddings, and persist an ingested URL capture.
 
@@ -206,16 +218,20 @@ async def process_url_capture(
         return True
 
     except Exception as exc:
+        if raise_on_transient and isinstance(exc, TRANSIENT_PROCESSOR_ERRORS):
+            raise
         safe_error = sanitize_error_message(exc)
         logger.warning("URL ingestion failed for capture %s: %s", capture_id, safe_error)
 
-        # Record failure state on Capture record
+        # Record failure state on Capture record (fenced if expected_updated_at is set)
         try:
             async with session_factory() as session:
                 async with session.begin():
                     result = await session.execute(select(Capture).where(Capture.id == capture_id))
                     persisted_capture = result.scalar_one_or_none()
-                    if persisted_capture:
+                    if persisted_capture and (
+                        expected_updated_at is None or persisted_capture.updated_at == expected_updated_at
+                    ):
                         persisted_capture.processing_status = ProcessingStatus.FAILED
                         persisted_capture.processed_at = datetime.now(timezone.utc)
                         persisted_capture.processing_error = safe_error
@@ -234,6 +250,8 @@ async def process_file_capture(
     session_factory=AsyncSessionLocal,
     storage_client: Optional[StorageClient] = None,
     embedding_provider: Optional[EmbeddingProvider] = None,
+    raise_on_transient: bool = False,
+    expected_updated_at: Optional[datetime] = None,
 ) -> bool:
     """Fetch stored binary document from S3/MinIO, extract text, chunk, embed, and persist.
 
@@ -366,6 +384,8 @@ async def process_file_capture(
         return True
 
     except Exception as exc:
+        if raise_on_transient and isinstance(exc, TRANSIENT_PROCESSOR_ERRORS):
+            raise
         safe_error = sanitize_error_message(exc)
         logger.warning("File ingestion failed for capture %s: %s", capture_id, safe_error)
 
@@ -374,7 +394,9 @@ async def process_file_capture(
                 async with session.begin():
                     result = await session.execute(select(Capture).where(Capture.id == capture_id))
                     persisted_capture = result.scalar_one_or_none()
-                    if persisted_capture:
+                    if persisted_capture and (
+                        expected_updated_at is None or persisted_capture.updated_at == expected_updated_at
+                    ):
                         persisted_capture.processing_status = ProcessingStatus.FAILED
                         persisted_capture.processed_at = datetime.now(timezone.utc)
                         persisted_capture.processing_error = safe_error

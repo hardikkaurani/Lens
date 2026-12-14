@@ -120,6 +120,7 @@ async def run_all_stage13_tests() -> None:
 
     global default_test_user
     await clean_github_connections()
+    prev_get_db = app.dependency_overrides.get(get_db)
     app.dependency_overrides[get_db] = override_get_db
     if default_test_user is None or default_test_user.id not in test_db.users:
         default_test_user = create_test_user("stage13_main_user@example.com")
@@ -130,7 +131,6 @@ async def run_all_stage13_tests() -> None:
     client = httpx.AsyncClient(transport=transport, base_url="http://test", headers=headers)
     try:
         await clean_github_connections()
-        app.dependency_overrides[get_db] = override_get_db
 
         # ----------------------------------------------------------------------
         # 1. OAuth configuration missing
@@ -832,10 +832,13 @@ async def run_all_stage13_tests() -> None:
 
         # Final cleanup
         app.dependency_overrides.pop(get_github_client, None)
-        app.dependency_overrides[get_db] = override_get_db
         await clean_github_connections()
     finally:
         app.dependency_overrides.pop(get_github_client, None)
+        if prev_get_db is not None:
+            app.dependency_overrides[get_db] = prev_get_db
+        else:
+            app.dependency_overrides.pop(get_db, None)
         await client.aclose()
         patcher.stop()
 
@@ -850,6 +853,22 @@ try:
     async def test_stage13_and_13_1_full_suite() -> None:
         """Pytest entrypoint executing the 40 integration and security tests."""
         await run_all_stage13_tests()
+
+    @pytest.mark.asyncio  # type: ignore[misc]
+    async def test_github_integration_dependency_override_cleanup() -> None:
+        """Task 2 (P1) Regression Test: Verify run_all_stage13_tests cleanly restores get_db dependency override."""
+        async def sentinel_get_db():
+            yield "sentinel"
+
+        # Case 1: Prior override exists -> must be preserved
+        app.dependency_overrides[get_db] = sentinel_get_db
+        await run_all_stage13_tests()
+        assert app.dependency_overrides.get(get_db) is sentinel_get_db, "Prior get_db override must be restored"
+
+        # Case 2: No prior override -> must be cleanly removed
+        app.dependency_overrides.pop(get_db, None)
+        await run_all_stage13_tests()
+        assert get_db not in app.dependency_overrides, "get_db override must be popped when no prior override existed"
 except ImportError:
     pass
 

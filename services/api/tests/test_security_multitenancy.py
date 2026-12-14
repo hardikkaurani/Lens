@@ -150,10 +150,6 @@ class FakeAsyncSession:
                 instance.activity_type = GitHubActivityType(instance.activity_type)
             if getattr(instance, "payload", None) is None:
                 instance.payload = {}
-        if isinstance(instance, Capture):
-            if getattr(instance, "user_id", None) is None:
-                if self.db.users:
-                    instance.user_id = next(iter(self.db.users.values())).id
         self.identity_map[(type(instance), instance.id)] = instance
 
     def add_all(self, instances: list[Any]) -> None:
@@ -1260,3 +1256,22 @@ async def test_worker_processors_reject_unowned_jobs():
 
     act_result = await process_github_activity_sync(unowned_conn.id, session_factory=mock_session_factory)
     assert act_result is False
+
+
+@pytest.mark.asyncio
+async def test_unattributed_capture_retains_none_user_id() -> None:
+    """Task 1 (P0) Regression Test: Verify FakeAsyncSession.add() does not silently assign a default user to an unattributed capture."""
+    # Ensure there is at least one user in test_db
+    test_user = create_test_user("unattributed_canary@example.com")
+    assert test_user.id in test_db.users
+
+    session = FakeAsyncSession(test_db)
+    unattributed_cap = Capture(
+        id=uuid.uuid4(),
+        user_id=None,
+        source_type=SourceType.TEXT,
+        content="Unattributed capture content",
+    )
+    session.add(unattributed_cap)
+    assert unattributed_cap.user_id is None, "FakeAsyncSession.add() must NOT implicitly assign user_id to unattributed Captures."
+

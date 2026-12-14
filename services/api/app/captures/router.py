@@ -37,7 +37,7 @@ from app.core.auth import get_current_user
 from app.core.config import Settings, get_settings
 from app.db.models import Capture, ProcessingStatus, SourceMetadata, SourceType, User
 from app.db.session import get_db
-from app.queue.job import enqueue_file_ingest_job, enqueue_url_ingest_job
+from app.queue.job import UncertainDispatchError, enqueue_file_ingest_job, enqueue_url_ingest_job
 from app.storage import StorageClient, get_storage_client
 
 logger = logging.getLogger(__name__)
@@ -86,10 +86,12 @@ async def create_capture(
                 )
                 db.add(source_meta)
 
-        # For URL captures: enqueue asynchronous ingestion job to Redis
+        # For URL captures: enqueue asynchronous ingestion job
         if is_url:
             try:
                 await enqueue_url_ingest_job(capture.id)
+            except UncertainDispatchError as e:
+                logger.warning("Uncertain URL ingestion dispatch for capture %s (keeping PENDING): %s", capture.id, e)
             except Exception as e:
                 logger.exception("Failed to enqueue URL ingestion job for capture %s: %s", capture.id, e)
                 # Preserve the capture in the database; record safe status without exposing Redis internals
@@ -272,6 +274,8 @@ async def upload_capture(
     # 7. Enqueue background processing job
     try:
         await enqueue_file_ingest_job(capture.id)
+    except UncertainDispatchError as queue_err:
+        logger.warning("Uncertain file ingestion dispatch for capture %s (keeping PENDING): %s", capture.id, queue_err)
     except Exception as queue_err:
         logger.exception("Failed to enqueue file ingestion job for capture %s: %s", capture.id, queue_err)
         try:
