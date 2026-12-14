@@ -60,11 +60,16 @@ class GitHubActivitySyncJob(BaseModel):
 
 
 
+class UncertainDispatchError(Exception):
+    """Raised when QStash publish outcome is uncertain (e.g. timeout/transport error after possible acceptance)."""
+
+
 async def _publish_qstash_job(
     body: dict[str, Any],
     deduplication_id: Optional[str] = None,
 ) -> bool:
     """Publish a minimal job payload to Upstash QStash for event-driven execution."""
+    import httpx
     from qstash import AsyncQStash
 
     settings = get_settings()
@@ -75,12 +80,15 @@ async def _publish_qstash_job(
 
     target_url = f"{base_url}/internal/jobs/process"
     qstash_client = AsyncQStash(token=token)
-    await qstash_client.message.publish_json(
-        url=target_url,
-        body=body,
-        deduplication_id=deduplication_id,
-        retries=3,
-    )
+    try:
+        await qstash_client.message.publish_json(
+            url=target_url,
+            body=body,
+            deduplication_id=deduplication_id,
+            retries=3,
+        )
+    except (httpx.TimeoutException, httpx.TransportError, TimeoutError, ConnectionError, OSError) as exc:
+        raise UncertainDispatchError(f"QStash dispatch outcome uncertain: {type(exc).__name__}") from exc
     logger.info("Dispatched QStash job type=%s to internal processor", body.get("job_type"))
     return True
 
@@ -94,7 +102,7 @@ async def enqueue_url_ingest_job(
     Returns True if successfully dispatched.
     Raises Exception if dispatch fails.
     """
-    if get_settings().JOB_EXECUTION_MODE == "qstash":
+    if get_settings().JOB_EXECUTION_MODE.strip().lower() == "qstash":
         return await _publish_qstash_job(
             {"job_type": "capture.url_ingest", "capture_id": str(capture_id)},
             deduplication_id=f"url-ingest-{capture_id}",
@@ -174,7 +182,7 @@ async def enqueue_file_ingest_job(
     Returns True if successfully dispatched.
     Raises Exception if dispatch fails.
     """
-    if get_settings().JOB_EXECUTION_MODE == "qstash":
+    if get_settings().JOB_EXECUTION_MODE.strip().lower() == "qstash":
         return await _publish_qstash_job(
             {"job_type": "capture.file_ingest", "capture_id": str(capture_id)},
             deduplication_id=f"file-ingest-{capture_id}",
@@ -251,7 +259,7 @@ async def enqueue_github_repo_sync_job(
     client: Optional[Redis] = None,
 ) -> bool:
     """Enqueue a new GitHub repository synchronization job into Redis or QStash."""
-    if get_settings().JOB_EXECUTION_MODE == "qstash":
+    if get_settings().JOB_EXECUTION_MODE.strip().lower() == "qstash":
         return await _publish_qstash_job(
             {"job_type": "github.repositories_sync", "connection_id": str(connection_id)},
         )
@@ -378,7 +386,7 @@ async def enqueue_github_activity_sync_job(
     client: Optional[Redis] = None,
 ) -> bool:
     """Enqueue a new GitHub activity synchronization job into Redis or QStash."""
-    if get_settings().JOB_EXECUTION_MODE == "qstash":
+    if get_settings().JOB_EXECUTION_MODE.strip().lower() == "qstash":
         return await _publish_qstash_job(
             {
                 "job_type": "github.activities_sync",

@@ -79,10 +79,10 @@ def verify_qstash_signature(signature: Optional[str], raw_body: str, request_url
 async def claim_capture_for_processing(
     capture_id: uuid.UUID,
     session_factory=AsyncSessionLocal,
-) -> tuple[str, Optional[uuid.UUID]]:
+) -> tuple[str, Optional[uuid.UUID], Optional[datetime]]:
     """Atomically claim a capture for processing, recovering stale PROCESSING jobs.
 
-    Returns (claim_state, user_id) where claim_state is one of:
+    Returns (claim_state, user_id, claim_timestamp) where claim_state is one of:
     - 'claimed'
     - 'missing'
     - 'unowned'
@@ -97,11 +97,11 @@ async def claim_capture_for_processing(
             res = await session.execute(select(Capture).where(Capture.id == capture_id))
             capture = res.scalar_one_or_none()
             if capture is None:
-                return ("missing", None)
+                return ("missing", None, None)
             if not getattr(capture, "user_id", None):
-                return ("unowned", None)
+                return ("unowned", None, None)
             if capture.processing_status == ProcessingStatus.COMPLETED:
-                return ("already_completed", capture.user_id)
+                return ("already_completed", capture.user_id, None)
 
             upd = await session.execute(
                 update(Capture)
@@ -116,8 +116,8 @@ async def claim_capture_for_processing(
                 .values(processing_status=ProcessingStatus.PROCESSING, updated_at=now)
             )
             if getattr(upd, "rowcount", 0) == 0:
-                return ("already_processing", capture.user_id)
-            return ("claimed", capture.user_id)
+                return ("already_processing", capture.user_id, None)
+            return ("claimed", capture.user_id, now)
 
 
 @router.post("/process", status_code=status.HTTP_200_OK)
@@ -140,6 +140,7 @@ async def process_internal_job(request: Request) -> dict[str, str]:
         ) from exc
 
     from worker.processor import (
+        TRANSIENT_PROCESSOR_ERRORS,
         process_file_capture,
         process_github_activity_sync,
         process_github_repo_sync,
@@ -153,7 +154,7 @@ async def process_internal_job(request: Request) -> dict[str, str]:
                 detail="capture_id is required for capture ingestion jobs.",
             )
 
-        claim_state, _ = await claim_capture_for_processing(payload.capture_id)
+        claim_state, _, claim_ts = await claim_capture_for_processing(payload.capture_id)
         if claim_state == "missing":
             return {"status": "abandoned_missing"}
         if claim_state == "unowned":
@@ -168,10 +169,18 @@ async def process_internal_job(request: Request) -> dict[str, str]:
 
         try:
             if payload.job_type == "capture.url_ingest":
-                ok = await process_url_capture(payload.capture_id)
+                ok = await process_url_capture(
+                    payload.capture_id,
+                    raise_on_transient=True,
+                    expected_updated_at=claim_ts,
+                )
             else:
-                ok = await process_file_capture(payload.capture_id)
-        except (TimeoutError, ConnectionError, OSError) as transient_exc:
+                ok = await process_file_capture(
+                    payload.capture_id,
+                    raise_on_transient=True,
+                    expected_updated_at=claim_ts,
+                )
+        except TRANSIENT_PROCESSOR_ERRORS as transient_exc:
             logger.warning("Transient error processing capture %s: %s", payload.capture_id, type(transient_exc).__name__)
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

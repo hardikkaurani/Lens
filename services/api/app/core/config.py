@@ -101,6 +101,7 @@ class Settings(BaseSettings):
         mode = (self.JOB_EXECUTION_MODE or "").strip().lower()
         if mode not in ("redis", "qstash"):
             raise ValueError("JOB_EXECUTION_MODE must be either 'redis' or 'qstash'.")
+        self.JOB_EXECUTION_MODE = mode
 
         if self.APP_ENV.strip().lower() != "production":
             return self
@@ -113,8 +114,8 @@ class Settings(BaseSettings):
             raise ValueError("JWT_SECRET must be explicitly set in production.")
         if any(m in jwt_secret.lower() for m in placeholder_markers) or jwt_secret == "lens-development-jwt-secret-key-32-bytes-minimum-security-entropy-v1":
             raise ValueError("JWT_SECRET must not use a placeholder or development fallback value in production.")
-        if len(jwt_secret.encode("utf-8")) < 32:
-            raise ValueError("JWT_SECRET must provide at least 32 bytes of secret material in production.")
+        if len(jwt_secret) < 32 or len(jwt_secret.encode("utf-8")) < 32:
+            raise ValueError("JWT_SECRET must provide at least 32 characters of secret material in production.")
 
         # 2. TOKEN_ENCRYPTION_KEY (required when GitHub OAuth is enabled)
         github_enabled = bool((self.GITHUB_CLIENT_ID or "").strip()) or bool((self.GITHUB_CLIENT_SECRET or "").strip())
@@ -189,6 +190,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=True,
+        hide_input_in_errors=True,
     )
 
 
