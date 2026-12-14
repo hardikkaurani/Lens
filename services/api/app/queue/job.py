@@ -6,6 +6,7 @@ from typing import Any, Awaitable, Optional, cast
 from pydantic import BaseModel, Field
 from redis.asyncio import Redis
 
+from app.core.config import get_settings
 from app.db.session import get_redis_client
 
 logger = logging.getLogger(__name__)
@@ -59,15 +60,46 @@ class GitHubActivitySyncJob(BaseModel):
 
 
 
+async def _publish_qstash_job(
+    body: dict[str, Any],
+    deduplication_id: Optional[str] = None,
+) -> bool:
+    """Publish a minimal job payload to Upstash QStash for event-driven execution."""
+    from qstash import AsyncQStash
+
+    settings = get_settings()
+    token = (settings.QSTASH_TOKEN or "").strip()
+    base_url = (settings.QSTASH_WORKER_BASE_URL or "").strip().rstrip("/")
+    if not token or not base_url:
+        raise RuntimeError("QSTASH_TOKEN and QSTASH_WORKER_BASE_URL must be configured for qstash job mode.")
+
+    target_url = f"{base_url}/internal/jobs/process"
+    qstash_client = AsyncQStash(token=token)
+    await qstash_client.message.publish_json(
+        url=target_url,
+        body=body,
+        deduplication_id=deduplication_id,
+        retries=3,
+    )
+    logger.info("Dispatched QStash job type=%s to internal processor", body.get("job_type"))
+    return True
+
+
 async def enqueue_url_ingest_job(
     capture_id: uuid.UUID,
     client: Optional[Redis] = None,
 ) -> bool:
-    """Enqueue a new URL ingestion job into Redis.
+    """Enqueue a new URL ingestion job into Redis or QStash depending on JOB_EXECUTION_MODE.
 
-    Returns True if successfully pushed to the Redis list.
-    Raises Exception if Redis communication fails.
+    Returns True if successfully dispatched.
+    Raises Exception if dispatch fails.
     """
+    if get_settings().JOB_EXECUTION_MODE == "qstash":
+        return await _publish_qstash_job(
+            {"job_type": "capture.url_ingest", "capture_id": str(capture_id)},
+            deduplication_id=f"url-ingest-{capture_id}",
+        )
+
     if client is None:
         client = get_redis_client()
 
@@ -137,11 +169,17 @@ async def enqueue_file_ingest_job(
     capture_id: uuid.UUID,
     client: Optional[Redis] = None,
 ) -> bool:
-    """Enqueue a new binary file / PDF ingestion job into Redis.
+    """Enqueue a new binary file / PDF ingestion job into Redis or QStash.
 
-    Returns True if successfully pushed to the Redis list.
-    Raises Exception if Redis communication fails.
+    Returns True if successfully dispatched.
+    Raises Exception if dispatch fails.
     """
+    if get_settings().JOB_EXECUTION_MODE == "qstash":
+        return await _publish_qstash_job(
+            {"job_type": "capture.file_ingest", "capture_id": str(capture_id)},
+            deduplication_id=f"file-ingest-{capture_id}",
+        )
+
     if client is None:
         client = get_redis_client()
 
@@ -212,7 +250,12 @@ async def enqueue_github_repo_sync_job(
     connection_id: uuid.UUID,
     client: Optional[Redis] = None,
 ) -> bool:
-    """Enqueue a new GitHub repository synchronization job into Redis."""
+    """Enqueue a new GitHub repository synchronization job into Redis or QStash."""
+    if get_settings().JOB_EXECUTION_MODE == "qstash":
+        return await _publish_qstash_job(
+            {"job_type": "github.repositories_sync", "connection_id": str(connection_id)},
+        )
+
     if client is None:
         client = get_redis_client()
 
@@ -334,7 +377,16 @@ async def enqueue_github_activity_sync_job(
     repository_ids: Optional[list[uuid.UUID]] = None,
     client: Optional[Redis] = None,
 ) -> bool:
-    """Enqueue a new GitHub activity synchronization job into Redis."""
+    """Enqueue a new GitHub activity synchronization job into Redis or QStash."""
+    if get_settings().JOB_EXECUTION_MODE == "qstash":
+        return await _publish_qstash_job(
+            {
+                "job_type": "github.activities_sync",
+                "connection_id": str(connection_id),
+                "repository_ids": [str(r) for r in repository_ids] if repository_ids else None,
+            },
+        )
+
     if client is None:
         client = get_redis_client()
 

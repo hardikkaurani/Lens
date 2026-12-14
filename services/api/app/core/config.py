@@ -78,6 +78,13 @@ class Settings(BaseSettings):
     SEARCH_DEFAULT_LIMIT: int = 10
     SEARCH_MAX_LIMIT: int = 50
 
+    # Stage 20.4C — Event-driven job execution settings (redis | qstash)
+    JOB_EXECUTION_MODE: str = "redis"
+    QSTASH_TOKEN: Optional[str] = None
+    QSTASH_CURRENT_SIGNING_KEY: Optional[str] = None
+    QSTASH_NEXT_SIGNING_KEY: Optional[str] = None
+    QSTASH_WORKER_BASE_URL: Optional[str] = None
+
     @field_validator("DATABASE_URL", mode="after")
     @classmethod
     def normalize_database_url(cls, v: str) -> str:
@@ -91,6 +98,10 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_production_settings(self) -> "Settings":
         """Fail fast on insecure or missing configuration when APP_ENV == 'production'."""
+        mode = (self.JOB_EXECUTION_MODE or "").strip().lower()
+        if mode not in ("redis", "qstash"):
+            raise ValueError("JOB_EXECUTION_MODE must be either 'redis' or 'qstash'.")
+
         if self.APP_ENV.strip().lower() != "production":
             return self
 
@@ -158,6 +169,18 @@ class Settings(BaseSettings):
             raise ValueError("FRONTEND_URL must be a valid http(s):// URL in production.")
         if "localhost" in frontend_url or "127.0.0.1" in frontend_url:
             raise ValueError("FRONTEND_URL must not point to localhost in production.")
+
+        # 7. QStash event-driven execution settings (when JOB_EXECUTION_MODE == 'qstash')
+        if mode == "qstash":
+            for field_name in ("QSTASH_TOKEN", "QSTASH_CURRENT_SIGNING_KEY", "QSTASH_NEXT_SIGNING_KEY"):
+                val = (getattr(self, field_name) or "").strip()
+                if not val or any(m in val.lower() for m in placeholder_markers):
+                    raise ValueError(f"{field_name} must be configured with a non-placeholder value when JOB_EXECUTION_MODE='qstash' in production.")
+            worker_base = (self.QSTASH_WORKER_BASE_URL or "").strip().lower()
+            if not worker_base or not worker_base.startswith("https://"):
+                raise ValueError("QSTASH_WORKER_BASE_URL must be a valid https:// URL when JOB_EXECUTION_MODE='qstash' in production.")
+            if "localhost" in worker_base or "127.0.0.1" in worker_base:
+                raise ValueError("QSTASH_WORKER_BASE_URL must not point to localhost in production.")
 
         return self
 

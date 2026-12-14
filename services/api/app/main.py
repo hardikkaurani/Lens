@@ -9,6 +9,7 @@ from app.core.config import get_settings
 from app.db.session import close_connections
 from app.health.router import router as health_router
 from app.integrations.github.router import router as github_router
+from app.queue.internal_router import router as internal_jobs_router
 from app.search.router import router as search_router
 
 settings = get_settings()
@@ -47,6 +48,7 @@ app.include_router(auth_router)
 app.include_router(captures_router)
 app.include_router(search_router)
 app.include_router(github_router)
+app.include_router(internal_jobs_router)
 
 
 @app.get("/", tags=["root"])
