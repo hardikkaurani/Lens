@@ -85,6 +85,14 @@ class Settings(BaseSettings):
     QSTASH_NEXT_SIGNING_KEY: Optional[str] = None
     QSTASH_WORKER_BASE_URL: Optional[str] = None
 
+    # Phase 1 Financial Safety Hardening — Quotas, Rate Limits & Kill Switch
+    MAX_USER_STORAGE_BYTES: int = 50 * 1024 * 1024  # 50 MB
+    MAX_USER_CAPTURES: int = 50
+    MAX_DAILY_INGESTIONS_PER_USER: int = 10
+    MAX_GLOBAL_DAILY_JOB_DISPATCHES: int = 1000
+    API_RATE_LIMIT_PER_MINUTE: int = 60
+    DISABLE_INGESTION: bool = False
+
     @field_validator("DATABASE_URL", mode="after")
     @classmethod
     def normalize_database_url(cls, v: str) -> str:

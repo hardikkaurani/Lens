@@ -23,6 +23,7 @@ from fastapi.security import HTTPAuthorizationCredentials
 from app.core.auth import get_current_user, get_current_user_from_token, http_bearer
 from app.core.config import Settings, get_settings
 from app.core.encryption import EncryptionError
+from app.core.quotas import check_rate_limit
 from app.core.security import TokenSecurityError, create_oauth_ticket, validate_oauth_ticket
 from app.db.models import GitHubRepository, User
 from app.db.session import get_db
@@ -445,6 +446,7 @@ async def sync_github_repositories(
     github_client: GitHubClient = Depends(get_github_client),
 ) -> GitHubRepoSyncResponse:
     """Trigger repository synchronization for the authenticated GitHub user."""
+    await check_rate_limit(current_user.id, fail_closed=(get_settings().APP_ENV.strip().lower() == "production"), limit_per_minute=10)
     connection = await get_github_connection(db, user_id=current_user.id)
     if not connection:
         raise HTTPException(
@@ -688,6 +690,7 @@ async def sync_github_activities(
     github_client: GitHubClient = Depends(get_github_client),
 ) -> GitHubActivitySyncResponse:
     """Trigger activity synchronization for selected repositories."""
+    await check_rate_limit(current_user.id, fail_closed=(get_settings().APP_ENV.strip().lower() == "production"), limit_per_minute=10)
     connection = await get_github_connection(db, user_id=current_user.id)
     if not connection:
         raise HTTPException(

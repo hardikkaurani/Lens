@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import get_current_user
+from app.core.quotas import check_rate_limit
 from app.db.models import User
 from app.db.session import get_db
 from app.search.schemas import SearchResponse
@@ -54,6 +55,7 @@ async def search_knowledge(
     db: AsyncSession = Depends(get_db),
 ) -> SearchResponse:
     """Execute unified search across all captured items and ingested GitHub activities."""
+    await check_rate_limit(current_user.id, fail_closed=False)
     # Reject empty or whitespace-only queries explicitly
     sanitized = q.strip()
     if not sanitized:
