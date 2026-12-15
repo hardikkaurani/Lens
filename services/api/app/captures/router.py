@@ -86,27 +86,32 @@ async def create_capture(
         initial_status = ProcessingStatus.PENDING if is_url else ProcessingStatus.COMPLETED
         processed_at = None if is_url else datetime.now(timezone.utc)
 
-        async with db.begin():
-            capture = Capture(
-                user_id=current_user.id,
-                source_type=SourceType(payload.source_type),
-                processing_status=initial_status,
-                processed_at=processed_at,
-                title=payload.title,
-                original_url=payload.original_url,
-                content=payload.content,
-                mime_type=payload.mime_type,
-                source_id=payload.source_id,
-            )
-            db.add(capture)
-            await db.flush()  # Populate capture.id for child relationship
-
-            if payload.metadata is not None:
-                source_meta = SourceMetadata(
-                    capture_id=capture.id,
-                    payload=payload.metadata,
+        try:
+            async with db.begin():
+                capture = Capture(
+                    user_id=current_user.id,
+                    source_type=SourceType(payload.source_type),
+                    processing_status=initial_status,
+                    processed_at=processed_at,
+                    title=payload.title,
+                    original_url=payload.original_url,
+                    content=payload.content,
+                    mime_type=payload.mime_type,
+                    source_id=payload.source_id,
                 )
-                db.add(source_meta)
+                db.add(capture)
+                await db.flush()  # Populate capture.id for child relationship
+
+                if payload.metadata is not None:
+                    source_meta = SourceMetadata(
+                        capture_id=capture.id,
+                        payload=payload.metadata,
+                    )
+                    db.add(source_meta)
+        except Exception:
+            await release_daily_ingestion_budget(current_user.id, budget_res_id)
+            await release_capture_quota(current_user.id, capture_res_id)
+            raise
 
         # For URL captures: enqueue asynchronous ingestion job
         if is_url:
@@ -308,8 +313,15 @@ async def upload_capture(
         await release_daily_ingestion_budget(current_user.id, budget_res_id)
         await release_capture_quota(current_user.id, capture_res_id)
         try:
-            storage.delete_object(object_key)
-            await release_storage_quota(current_user.id, storage_res_id)
+            deleted = storage.delete_object(object_key)
+            if deleted:
+                await release_storage_quota(current_user.id, storage_res_id)
+            else:
+                logger.error(
+                    "Orphaned object cleanup returned False for %s (keeping storage reservation %s)",
+                    object_key,
+                    storage_res_id,
+                )
         except Exception as del_err:
             logger.error(
                 "Orphaned object cleanup failed for %s (keeping storage reservation %s): %s",

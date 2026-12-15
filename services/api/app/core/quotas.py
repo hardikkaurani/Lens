@@ -12,14 +12,17 @@ from app.db.session import get_redis_client
 
 logger = logging.getLogger(__name__)
 
-# Atomic Lua: reserve amount against counter_key with explicit reservation state & optional TTL
+# Atomic Lua: reserve amount against counter_key with explicit reservation state, atomic seed, & optional TTL
 # KEYS[1] = counter_key, KEYS[2] = reservation_key
-# ARGV[1] = amount, ARGV[2] = limit, ARGV[3] = counter_ttl (0 for no TTL), ARGV[4] = res_ttl
+# ARGV[1] = amount, ARGV[2] = limit, ARGV[3] = counter_ttl (0 for no TTL), ARGV[4] = res_ttl, ARGV[5] = initial_seed
 _LUA_RESERVE = """
 local status = redis.call('HGET', KEYS[2], 'status')
 if status == 'reserved' or status == 'settled' then
     local cur = tonumber(redis.call('GET', KEYS[1]) or '0')
     return {1, cur, 0}
+end
+if redis.call('EXISTS', KEYS[1]) == 0 and tonumber(ARGV[5] or '0') > 0 then
+    redis.call('SET', KEYS[1], tonumber(ARGV[5]))
 end
 local cur = tonumber(redis.call('GET', KEYS[1]) or '0')
 local amt = tonumber(ARGV[1])
@@ -114,16 +117,18 @@ redis.call('EXPIRE', KEYS[3], tonumber(ARGV[3]))
 return {1, 0}
 """
 
-# Atomic Lua: idempotent release of dual-key daily budget reservation
-# KEYS[1] = user_key, KEYS[2] = global_key, KEYS[3] = reservation_key
+# Atomic Lua: idempotent release of dual-key daily budget reservation using stored original UTC-day keys
+# KEYS[1] = reservation_key
 _LUA_DAILY_BUDGET_RELEASE = """
-local status = redis.call('HGET', KEYS[3], 'status')
+local status = redis.call('HGET', KEYS[1], 'status')
 if status ~= 'reserved' then
     return 0
 end
-redis.call('HSET', KEYS[3], 'status', 'released')
-if redis.call('DECR', KEYS[1]) < 0 then redis.call('SET', KEYS[1], 0) end
-if redis.call('DECR', KEYS[2]) < 0 then redis.call('SET', KEYS[2], 0) end
+local u_key = redis.call('HGET', KEYS[1], 'user_key')
+local g_key = redis.call('HGET', KEYS[1], 'global_key')
+redis.call('HSET', KEYS[1], 'status', 'released')
+if u_key and redis.call('DECR', u_key) < 0 then redis.call('SET', u_key, 0) end
+if g_key and redis.call('DECR', g_key) < 0 then redis.call('SET', g_key, 0) end
 return 1
 """
 
@@ -139,13 +144,14 @@ def _minute_bucket() -> str:
 async def check_rate_limit(
     user_id: uuid.UUID,
     *,
+    namespace: str = "api",
     fail_closed: bool = False,
     limit_per_minute: Optional[int] = None,
 ) -> None:
     """Enforce per-user per-minute API rate limit using atomic Redis Lua script."""
     settings = get_settings()
     limit = limit_per_minute if limit_per_minute is not None else settings.API_RATE_LIMIT_PER_MINUTE
-    key = f"lens:ratelimit:{user_id}:{_minute_bucket()}"
+    key = f"lens:ratelimit:{namespace}:{user_id}:{_minute_bucket()}"
     try:
         redis = get_redis_client()
         allowed = await redis.eval(_LUA_RATE_LIMIT, 1, key, limit, 60)
@@ -171,6 +177,7 @@ async def reserve_storage_quota(
     *,
     reservation_id: Optional[str] = None,
     max_bytes: Optional[int] = None,
+    initial_seed: int = 0,
     fail_closed: bool = True,
 ) -> Optional[str]:
     """Atomically reserve storage bytes for a user; returns reservation_id."""
@@ -181,7 +188,7 @@ async def reserve_storage_quota(
     res_key = f"lens:res:{res_id}"
     try:
         redis = get_redis_client()
-        result = await redis.eval(_LUA_RESERVE, 2, counter_key, res_key, bytes_needed, limit, 0, 86400)
+        result = await redis.eval(_LUA_RESERVE, 2, counter_key, res_key, bytes_needed, limit, 0, 86400, initial_seed)
         if not result[0]:
             raise HTTPException(
                 status_code=status.HTTP_413_CONTENT_TOO_LARGE,
@@ -239,6 +246,7 @@ async def reserve_capture_quota(
     *,
     reservation_id: Optional[str] = None,
     max_captures: Optional[int] = None,
+    initial_seed: int = 0,
     fail_closed: bool = True,
 ) -> Optional[str]:
     """Atomically reserve 1 capture slot for a user; returns reservation_id."""
@@ -249,7 +257,7 @@ async def reserve_capture_quota(
     res_key = f"lens:res:{res_id}"
     try:
         redis = get_redis_client()
-        result = await redis.eval(_LUA_RESERVE, 2, counter_key, res_key, 1, limit, 0, 86400)
+        result = await redis.eval(_LUA_RESERVE, 2, counter_key, res_key, 1, limit, 0, 86400, initial_seed)
         if not result[0]:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -336,16 +344,13 @@ async def reserve_daily_ingestion_budget(
 
 
 async def release_daily_ingestion_budget(user_id: uuid.UUID, reservation_id: Optional[str]) -> bool:
-    """Idempotently release reserved daily ingestion and global dispatch slots."""
+    """Idempotently release reserved daily ingestion and global dispatch slots using stored keys."""
     if not reservation_id:
         return False
-    day = _today_utc()
-    user_key = f"lens:quota:daily_ingest:{user_id}:{day}"
-    global_key = f"lens:quota:global_dispatch:{day}"
     res_key = f"lens:res:{reservation_id}"
     try:
         redis = get_redis_client()
-        res = await redis.eval(_LUA_DAILY_BUDGET_RELEASE, 3, user_key, global_key, res_key)
+        res = await redis.eval(_LUA_DAILY_BUDGET_RELEASE, 1, res_key)
         return bool(res)
     except Exception as exc:
         logger.warning("Failed to release daily ingestion budget for user %s: %s", user_id, type(exc).__name__)

@@ -446,7 +446,7 @@ async def sync_github_repositories(
     github_client: GitHubClient = Depends(get_github_client),
 ) -> GitHubRepoSyncResponse:
     """Trigger repository synchronization for the authenticated GitHub user."""
-    await check_rate_limit(current_user.id, fail_closed=(get_settings().APP_ENV.strip().lower() == "production"), limit_per_minute=10)
+    await check_rate_limit(current_user.id, namespace="github_sync", fail_closed=(get_settings().APP_ENV.strip().lower() == "production"), limit_per_minute=10)
     connection = await get_github_connection(db, user_id=current_user.id)
     if not connection:
         raise HTTPException(
@@ -690,7 +690,7 @@ async def sync_github_activities(
     github_client: GitHubClient = Depends(get_github_client),
 ) -> GitHubActivitySyncResponse:
     """Trigger activity synchronization for selected repositories."""
-    await check_rate_limit(current_user.id, fail_closed=(get_settings().APP_ENV.strip().lower() == "production"), limit_per_minute=10)
+    await check_rate_limit(current_user.id, namespace="github_sync", fail_closed=(get_settings().APP_ENV.strip().lower() == "production"), limit_per_minute=10)
     connection = await get_github_connection(db, user_id=current_user.id)
     if not connection:
         raise HTTPException(

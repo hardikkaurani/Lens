@@ -40,9 +40,12 @@ class _LuaEmulatingRedis:
         if script == _LUA_RESERVE:
             c_key, r_key = keys
             amt, lim = int(argv[0]), int(argv[1])
+            seed = int(argv[4]) if len(argv) > 4 else 0
             st = self.hashes.get(r_key, {}).get("status")
             if st in ("reserved", "settled"):
                 return [1, self.counters.get(c_key, 0), 0]
+            if c_key not in self.counters and seed > 0:
+                self.counters[c_key] = seed
             cur = self.counters.get(c_key, 0)
             if cur + amt > lim:
                 return [0, cur, 0]
@@ -93,17 +96,21 @@ class _LuaEmulatingRedis:
                 return [0, 2]
             self.counters[u_key] = u_cur + 1
             self.counters[g_key] = g_cur + 1
-            self.hashes[r_key] = {"status": "reserved"}
+            self.hashes[r_key] = {"status": "reserved", "user_key": u_key, "global_key": g_key}
             return [1, 0]
 
         if script == _LUA_DAILY_BUDGET_RELEASE:
-            u_key, g_key, r_key = keys
+            r_key = keys[0]
             h = self.hashes.get(r_key, {})
             if h.get("status") != "reserved":
                 return 0
+            u_key = h.get("user_key")
+            g_key = h.get("global_key")
             h["status"] = "released"
-            self.counters[u_key] = max(0, self.counters.get(u_key, 0) - 1)
-            self.counters[g_key] = max(0, self.counters.get(g_key, 0) - 1)
+            if u_key:
+                self.counters[u_key] = max(0, self.counters.get(u_key, 0) - 1)
+            if g_key:
+                self.counters[g_key] = max(0, self.counters.get(g_key, 0) - 1)
             return 1
 
         raise ValueError("Unknown Lua script")
@@ -305,11 +312,42 @@ async def test_upload_endpoint_lifecycle_and_failure_rollbacks() -> None:
                 fake_storage.delete_object.assert_called_once()
                 assert redis.counters.get(f"lens:quota:storage:{test_user.id}", 0) == 0
 
-                # 3. DB failure + delete_object failure keeps storage reservation (no undercounting)
+                # 3. DB failure + delete_object returns False keeps storage reservation (no undercounting)
+                fake_storage.delete_object.return_value = False
+                fake_storage.delete_object.side_effect = None
+                r_del_false = await client.post("/captures/upload", files={"file": ("doc.pdf", pdf_bytes, "application/pdf")})
+                assert r_del_false.status_code == 500
+                assert redis.counters.get(f"lens:quota:storage:{test_user.id}", 0) == len(pdf_bytes)
+
+                # 4. DB failure + delete_object raises keeps storage reservation
                 fake_storage.delete_object.side_effect = RuntimeError("Delete failed")
                 r_del = await client.post("/captures/upload", files={"file": ("doc.pdf", pdf_bytes, "application/pdf")})
                 assert r_del.status_code == 500
-                assert redis.counters.get(f"lens:quota:storage:{test_user.id}", 0) == len(pdf_bytes)
+                assert redis.counters.get(f"lens:quota:storage:{test_user.id}", 0) == len(pdf_bytes) * 2
     finally:
         app.dependency_overrides.clear()
         app.dependency_overrides.update(prev_overrides)
+
+
+@pytest.mark.asyncio
+async def test_atomic_seed_separate_rate_limit_namespaces_and_uncertain_redis_dispatch() -> None:
+    from unittest.mock import AsyncMock
+    from app.queue.job import UncertainDispatchError, enqueue_url_ingest_job
+
+    redis = _LuaEmulatingRedis()
+    uid = uuid.uuid4()
+    with patch("app.core.quotas.get_redis_client", return_value=redis):
+        # Atomic initial_seed on cold counter
+        res_id = await reserve_storage_quota(uid, 10, max_bytes=100, initial_seed=80)
+        assert res_id is not None
+        assert redis.counters[f"lens:quota:storage:{uid}"] == 90
+
+        # Separate namespaces do not collide
+        await check_rate_limit(uid, namespace="api", limit_per_minute=1)
+        await check_rate_limit(uid, namespace="github_sync", limit_per_minute=1)
+
+    # Uncertain Redis LPUSH outcome raises UncertainDispatchError
+    mock_redis = AsyncMock()
+    mock_redis.lpush.side_effect = TimeoutError("Redis socket timeout after write")
+    with pytest.raises(UncertainDispatchError):
+        await enqueue_url_ingest_job(uuid.uuid4(), client=mock_redis)

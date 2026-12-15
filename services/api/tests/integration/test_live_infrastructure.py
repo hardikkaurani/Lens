@@ -151,8 +151,8 @@ async def test_live_redis_lua_quota_atomicity_and_idempotency() -> None:
 
         # 7. Dual-key daily budget atomicity + idempotent release
         assert await client.eval(_LUA_DAILY_BUDGET_RESERVE, 3, u_key, g_key, b_res_key, 1, 1, 60) == [1, 0]
-        assert await client.eval(_LUA_DAILY_BUDGET_RELEASE, 3, u_key, g_key, b_res_key) == 1
-        assert await client.eval(_LUA_DAILY_BUDGET_RELEASE, 3, u_key, g_key, b_res_key) == 0
+        assert await client.eval(_LUA_DAILY_BUDGET_RELEASE, 1, b_res_key) == 1
+        assert await client.eval(_LUA_DAILY_BUDGET_RELEASE, 1, b_res_key) == 0
         assert int(await client.get(u_key)) == 0
         assert int(await client.get(g_key)) == 0
     finally:

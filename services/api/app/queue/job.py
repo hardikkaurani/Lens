@@ -115,7 +115,10 @@ async def enqueue_url_ingest_job(
     payload = job.model_dump_json()
 
     # Push to head of Redis list
-    await cast(Awaitable[int], client.lpush(URL_INGEST_QUEUE, payload))
+    try:
+        await cast(Awaitable[int], client.lpush(URL_INGEST_QUEUE, payload))
+    except (TimeoutError, ConnectionError, OSError) as exc:
+        raise UncertainDispatchError(f"Redis URL ingest dispatch outcome uncertain: {type(exc).__name__}") from exc
     logger.info("Enqueued URL ingest job for capture %s", capture_id)
     return True
 
@@ -195,7 +198,10 @@ async def enqueue_file_ingest_job(
     payload = job.model_dump_json()
 
     # Push to head of Redis list
-    await cast(Awaitable[int], client.lpush(FILE_INGEST_QUEUE, payload))
+    try:
+        await cast(Awaitable[int], client.lpush(FILE_INGEST_QUEUE, payload))
+    except (TimeoutError, ConnectionError, OSError) as exc:
+        raise UncertainDispatchError(f"Redis file ingest dispatch outcome uncertain: {type(exc).__name__}") from exc
     logger.info("Enqueued file ingest job for capture %s", capture_id)
     return True
 
