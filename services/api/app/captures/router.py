@@ -35,6 +35,16 @@ from app.captures.validation import (
 )
 from app.core.auth import get_current_user
 from app.core.config import Settings, get_settings
+from app.core.quotas import (
+    check_rate_limit,
+    enforce_ingestion_enabled,
+    release_capture_quota,
+    release_daily_ingestion_budget,
+    release_storage_quota,
+    reserve_capture_quota,
+    reserve_daily_ingestion_budget,
+    reserve_storage_quota,
+)
 from app.db.models import Capture, ProcessingStatus, SourceMetadata, SourceType, User
 from app.db.session import get_db
 from app.queue.job import UncertainDispatchError, enqueue_file_ingest_job, enqueue_url_ingest_job
@@ -59,32 +69,49 @@ async def create_capture(
     db: AsyncSession = Depends(get_db),
 ) -> CaptureDetailResponse:
     """Create a new Capture record owned by current_user and optional SourceMetadata atomically."""
+    enforce_ingestion_enabled()
+    is_url = payload.source_type == "url"
+    is_prod = get_settings().APP_ENV.strip().lower() == "production"
+    await check_rate_limit(current_user.id, fail_closed=(is_url and is_prod))
+    capture_res_id = await reserve_capture_quota(current_user.id, db=db, fail_closed=is_prod)
+    budget_res_id: Optional[str] = None
+    if is_url:
+        try:
+            budget_res_id = await reserve_daily_ingestion_budget(current_user.id, fail_closed=is_prod)
+        except Exception:
+            await release_capture_quota(current_user.id, capture_res_id)
+            raise
+
     try:
-        is_url = payload.source_type == "url"
         initial_status = ProcessingStatus.PENDING if is_url else ProcessingStatus.COMPLETED
         processed_at = None if is_url else datetime.now(timezone.utc)
 
-        async with db.begin():
-            capture = Capture(
-                user_id=current_user.id,
-                source_type=SourceType(payload.source_type),
-                processing_status=initial_status,
-                processed_at=processed_at,
-                title=payload.title,
-                original_url=payload.original_url,
-                content=payload.content,
-                mime_type=payload.mime_type,
-                source_id=payload.source_id,
-            )
-            db.add(capture)
-            await db.flush()  # Populate capture.id for child relationship
-
-            if payload.metadata is not None:
-                source_meta = SourceMetadata(
-                    capture_id=capture.id,
-                    payload=payload.metadata,
+        try:
+            async with db.begin():
+                capture = Capture(
+                    user_id=current_user.id,
+                    source_type=SourceType(payload.source_type),
+                    processing_status=initial_status,
+                    processed_at=processed_at,
+                    title=payload.title,
+                    original_url=payload.original_url,
+                    content=payload.content,
+                    mime_type=payload.mime_type,
+                    source_id=payload.source_id,
                 )
-                db.add(source_meta)
+                db.add(capture)
+                await db.flush()  # Populate capture.id for child relationship
+
+                if payload.metadata is not None:
+                    source_meta = SourceMetadata(
+                        capture_id=capture.id,
+                        payload=payload.metadata,
+                    )
+                    db.add(source_meta)
+        except Exception:
+            await release_daily_ingestion_budget(current_user.id, budget_res_id)
+            await release_capture_quota(current_user.id, capture_res_id)
+            raise
 
         # For URL captures: enqueue asynchronous ingestion job
         if is_url:
@@ -93,6 +120,7 @@ async def create_capture(
             except UncertainDispatchError as e:
                 logger.warning("Uncertain URL ingestion dispatch for capture %s (keeping PENDING): %s", capture.id, e)
             except Exception as e:
+                await release_daily_ingestion_budget(current_user.id, budget_res_id)
                 logger.exception("Failed to enqueue URL ingestion job for capture %s: %s", capture.id, e)
                 # Preserve the capture in the database; record safe status without exposing Redis internals
                 try:
@@ -145,6 +173,9 @@ async def upload_capture(
     settings: Settings = Depends(get_settings),
 ) -> CaptureDetailResponse:
     """Handle multipart file upload, validate binary document, persist metadata, and enqueue processing."""
+    enforce_ingestion_enabled()
+    is_prod = settings.APP_ENV.strip().lower() == "production"
+    await check_rate_limit(current_user.id, fail_closed=is_prod)
     # 1. Validate MIME type
     try:
         validate_pdf_content_type(file.content_type)
@@ -202,13 +233,24 @@ async def upload_capture(
     buffer.seek(0)
     file_sha256 = hasher.hexdigest()
 
-    # 4. Generate secure internal object key partitioned by authenticated tenant
+    # 4. Generate secure internal object key & reserve quotas atomically before upload
     capture_id = uuid.uuid4()
     object_key = storage.generate_secure_object_key(
         capture_id,
         extension=".pdf",
         user_id=current_user.id,
     )
+
+    capture_res_id = await reserve_capture_quota(current_user.id, db=db, fail_closed=is_prod)
+    storage_res_id: Optional[str] = None
+    budget_res_id: Optional[str] = None
+    try:
+        storage_res_id = await reserve_storage_quota(current_user.id, total_bytes, db=db, fail_closed=is_prod)
+        budget_res_id = await reserve_daily_ingestion_budget(current_user.id, fail_closed=is_prod)
+    except Exception:
+        await release_storage_quota(current_user.id, storage_res_id)
+        await release_capture_quota(current_user.id, capture_res_id)
+        raise
 
     # 5. Put object into storage
     try:
@@ -220,6 +262,9 @@ async def upload_capture(
             content_type="application/pdf",
         )
     except Exception as storage_err:
+        await release_daily_ingestion_budget(current_user.id, budget_res_id)
+        await release_storage_quota(current_user.id, storage_res_id)
+        await release_capture_quota(current_user.id, capture_res_id)
         logger.exception("Failed to store object '%s' in object storage: %s", object_key, storage_err)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -265,7 +310,25 @@ async def upload_capture(
             object_key,
             db_err,
         )
-        storage.delete_object(object_key)
+        await release_daily_ingestion_budget(current_user.id, budget_res_id)
+        await release_capture_quota(current_user.id, capture_res_id)
+        try:
+            deleted = storage.delete_object(object_key)
+            if deleted:
+                await release_storage_quota(current_user.id, storage_res_id)
+            else:
+                logger.error(
+                    "Orphaned object cleanup returned False for %s (keeping storage reservation %s)",
+                    object_key,
+                    storage_res_id,
+                )
+        except Exception as del_err:
+            logger.error(
+                "Orphaned object cleanup failed for %s (keeping storage reservation %s): %s",
+                object_key,
+                storage_res_id,
+                del_err,
+            )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to persist capture. Uploaded object was cleaned up safely.",
@@ -277,6 +340,7 @@ async def upload_capture(
     except UncertainDispatchError as queue_err:
         logger.warning("Uncertain file ingestion dispatch for capture %s (keeping PENDING): %s", capture.id, queue_err)
     except Exception as queue_err:
+        await release_daily_ingestion_budget(current_user.id, budget_res_id)
         logger.exception("Failed to enqueue file ingestion job for capture %s: %s", capture.id, queue_err)
         try:
             async with db.begin():
