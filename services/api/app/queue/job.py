@@ -4,6 +4,7 @@ import uuid
 from typing import Any, Awaitable, Optional, cast
 
 from pydantic import BaseModel, Field
+import redis.exceptions as redis_exceptions
 from redis.asyncio import Redis
 
 from app.core.config import get_settings
@@ -117,7 +118,7 @@ async def enqueue_url_ingest_job(
     # Push to head of Redis list
     try:
         await cast(Awaitable[int], client.lpush(URL_INGEST_QUEUE, payload))
-    except (TimeoutError, ConnectionError, OSError) as exc:
+    except (redis_exceptions.TimeoutError, redis_exceptions.ConnectionError, TimeoutError, ConnectionError, OSError) as exc:
         raise UncertainDispatchError(f"Redis URL ingest dispatch outcome uncertain: {type(exc).__name__}") from exc
     logger.info("Enqueued URL ingest job for capture %s", capture_id)
     return True
@@ -200,7 +201,7 @@ async def enqueue_file_ingest_job(
     # Push to head of Redis list
     try:
         await cast(Awaitable[int], client.lpush(FILE_INGEST_QUEUE, payload))
-    except (TimeoutError, ConnectionError, OSError) as exc:
+    except (redis_exceptions.TimeoutError, redis_exceptions.ConnectionError, TimeoutError, ConnectionError, OSError) as exc:
         raise UncertainDispatchError(f"Redis file ingest dispatch outcome uncertain: {type(exc).__name__}") from exc
     logger.info("Enqueued file ingest job for capture %s", capture_id)
     return True

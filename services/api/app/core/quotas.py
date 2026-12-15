@@ -6,8 +6,11 @@ from typing import Optional
 import uuid
 
 from fastapi import HTTPException, status
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.db.models import Capture, SourceMetadata, SourceType
 from app.db.session import get_redis_client
 
 logger = logging.getLogger(__name__)
@@ -171,10 +174,33 @@ async def check_rate_limit(
             ) from exc
 
 
+async def _get_persisted_capture_count(db: AsyncSession, user_id: uuid.UUID) -> int:
+    res = await db.execute(select(func.count(Capture.id)).where(Capture.user_id == user_id))
+    return int(res.scalar() or 0)
+
+
+async def _get_persisted_storage_bytes(db: AsyncSession, user_id: uuid.UUID) -> int:
+    res = await db.execute(
+        select(SourceMetadata.payload)
+        .join(Capture, Capture.id == SourceMetadata.capture_id)
+        .where(Capture.user_id == user_id, Capture.source_type == SourceType.PDF)
+    )
+    total = 0
+    for payload in res.scalars().all():
+        if not isinstance(payload, dict) or "byte_size" not in payload:
+            raise ValueError("Missing byte_size in persisted PDF SourceMetadata")
+        size = payload["byte_size"]
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+            raise ValueError("Invalid byte_size in persisted PDF SourceMetadata")
+        total += size
+    return total
+
+
 async def reserve_storage_quota(
     user_id: uuid.UUID,
     bytes_needed: int,
     *,
+    db: Optional[AsyncSession] = None,
     reservation_id: Optional[str] = None,
     max_bytes: Optional[int] = None,
     initial_seed: int = 0,
@@ -188,7 +214,10 @@ async def reserve_storage_quota(
     res_key = f"lens:res:{res_id}"
     try:
         redis = get_redis_client()
-        result = await redis.eval(_LUA_RESERVE, 2, counter_key, res_key, bytes_needed, limit, 0, 86400, initial_seed)
+        seed = initial_seed
+        if db is not None and seed == 0 and not await redis.exists(counter_key):
+            seed = await _get_persisted_storage_bytes(db, user_id)
+        result = await redis.eval(_LUA_RESERVE, 2, counter_key, res_key, bytes_needed, limit, 0, 86400, seed)
         if not result[0]:
             raise HTTPException(
                 status_code=status.HTTP_413_CONTENT_TOO_LARGE,
@@ -244,6 +273,7 @@ async def release_storage_quota(user_id: uuid.UUID, reservation_id: Optional[str
 async def reserve_capture_quota(
     user_id: uuid.UUID,
     *,
+    db: Optional[AsyncSession] = None,
     reservation_id: Optional[str] = None,
     max_captures: Optional[int] = None,
     initial_seed: int = 0,
@@ -257,7 +287,10 @@ async def reserve_capture_quota(
     res_key = f"lens:res:{res_id}"
     try:
         redis = get_redis_client()
-        result = await redis.eval(_LUA_RESERVE, 2, counter_key, res_key, 1, limit, 0, 86400, initial_seed)
+        seed = initial_seed
+        if db is not None and seed == 0 and not await redis.exists(counter_key):
+            seed = await _get_persisted_capture_count(db, user_id)
+        result = await redis.eval(_LUA_RESERVE, 2, counter_key, res_key, 1, limit, 0, 86400, seed)
         if not result[0]:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,

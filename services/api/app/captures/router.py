@@ -73,7 +73,7 @@ async def create_capture(
     is_url = payload.source_type == "url"
     is_prod = get_settings().APP_ENV.strip().lower() == "production"
     await check_rate_limit(current_user.id, fail_closed=(is_url and is_prod))
-    capture_res_id = await reserve_capture_quota(current_user.id, fail_closed=(is_url and is_prod))
+    capture_res_id = await reserve_capture_quota(current_user.id, db=db, fail_closed=is_prod)
     budget_res_id: Optional[str] = None
     if is_url:
         try:
@@ -241,11 +241,11 @@ async def upload_capture(
         user_id=current_user.id,
     )
 
-    capture_res_id = await reserve_capture_quota(current_user.id, fail_closed=is_prod)
+    capture_res_id = await reserve_capture_quota(current_user.id, db=db, fail_closed=is_prod)
     storage_res_id: Optional[str] = None
     budget_res_id: Optional[str] = None
     try:
-        storage_res_id = await reserve_storage_quota(current_user.id, total_bytes, fail_closed=is_prod)
+        storage_res_id = await reserve_storage_quota(current_user.id, total_bytes, db=db, fail_closed=is_prod)
         budget_res_id = await reserve_daily_ingestion_budget(current_user.id, fail_closed=is_prod)
     except Exception:
         await release_storage_quota(current_user.id, storage_res_id)
