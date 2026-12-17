@@ -12,19 +12,22 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from app.core.config import get_settings
+from app.db.url import normalize_asyncpg_url
 
 logger = logging.getLogger(__name__)
 
 settings = get_settings()
+_db_url, _db_connect_args = normalize_asyncpg_url(settings.DATABASE_URL)
 
 # Asynchronous SQLAlchemy Engine with connection pooling
 engine: AsyncEngine = create_async_engine(
-    settings.DATABASE_URL,
+    _db_url,
     echo=False,
     pool_size=10,
     max_overflow=20,
     pool_pre_ping=True,
     pool_recycle=3600,
+    connect_args=_db_connect_args,
 )
 
 # Async session factory
