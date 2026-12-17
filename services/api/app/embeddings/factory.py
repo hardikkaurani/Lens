@@ -5,6 +5,7 @@ from typing import Optional
 
 from app.core.config import Settings, get_settings
 from app.embeddings.base import EmbeddingProvider, EmbeddingProviderError
+from app.embeddings.gemini import GeminiEmbeddingProvider
 from app.embeddings.openai import OpenAIEmbeddingProvider
 from app.embeddings.test_provider import DeterministicTestEmbeddingProvider
 
@@ -72,6 +73,35 @@ def get_embedding_provider(
             api_key=api_key,
             base_url=cfg.OPENAI_BASE_URL,
             model_name=cfg.EMBEDDING_MODEL,
+            dimension=cfg.EMBEDDING_DIMENSION,
+            timeout=cfg.EMBEDDING_TIMEOUT,
+            max_batch_size=cfg.EMBEDDING_BATCH_SIZE,
+        )
+
+    if name == "gemini":
+        api_key = cfg.GEMINI_API_KEY
+        if not api_key:
+            if cfg.APP_ENV in ("development", "test"):
+                logger.info(
+                    "No Gemini API key configured in %s environment; using DeterministicTestEmbeddingProvider",
+                    cfg.APP_ENV,
+                )
+                return DeterministicTestEmbeddingProvider(
+                    dimension=cfg.EMBEDDING_DIMENSION,
+                    model_name="gemini-embedding-001",
+                )
+            raise EmbeddingProviderError(
+                "Gemini embedding provider configured, but GEMINI_API_KEY is not set."
+            )
+
+        gemini_model = (
+            "gemini-embedding-001"
+            if cfg.EMBEDDING_MODEL == "text-embedding-3-small"
+            else cfg.EMBEDDING_MODEL
+        )
+        return GeminiEmbeddingProvider(
+            api_key=api_key,
+            model_name=gemini_model,
             dimension=cfg.EMBEDDING_DIMENSION,
             timeout=cfg.EMBEDDING_TIMEOUT,
             max_batch_size=cfg.EMBEDDING_BATCH_SIZE,

@@ -264,7 +264,7 @@ class SearchService:
             query_vector: Optional[list[float]] = None
             try:
                 provider = embedding_provider or get_embedding_provider(settings=self.settings)
-                raw_vector = await provider.embed_text(sanitized_query)
+                raw_vector = await provider.embed_text(sanitized_query, task_type="RETRIEVAL_QUERY")
                 query_vector = validate_embedding_vector(
                     raw_vector, self.settings.EMBEDDING_DIMENSION
                 )

@@ -4,6 +4,8 @@ import hashlib
 import math
 import re
 
+from typing import Optional
+
 from app.embeddings.base import EmbeddingProvider, validate_embedding_vector
 
 
@@ -66,10 +68,10 @@ class DeterministicTestEmbeddingProvider(EmbeddingProvider):
 
         return validate_embedding_vector(vec, self._dimension)
 
-    async def embed_text(self, text: str) -> list[float]:
+    async def embed_text(self, text: str, *, task_type: Optional[str] = None) -> list[float]:
         """Embed a single text string."""
         return self._generate_vector(text)
 
-    async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+    async def embed_texts(self, texts: list[str], *, task_type: Optional[str] = None) -> list[list[float]]:
         """Embed a batch of text strings, preserving ordering."""
         return [self._generate_vector(t) for t in texts]

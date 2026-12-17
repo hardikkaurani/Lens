@@ -1,7 +1,7 @@
 """Core embedding provider interface, exception hierarchy, and vector validation."""
 
 import math
-from typing import Protocol, runtime_checkable
+from typing import Optional, Protocol, runtime_checkable
 
 
 class EmbeddingError(Exception):
@@ -69,14 +69,14 @@ class EmbeddingProvider(Protocol):
         """Underlying model identifier."""
         ...
 
-    async def embed_text(self, text: str) -> list[float]:
+    async def embed_text(self, text: str, *, task_type: Optional[str] = None) -> list[float]:
         """Embed a single text string into a 1536-dimensional float vector.
 
         Must return a validated vector of exactly self.dimension elements.
         """
         ...
 
-    async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+    async def embed_texts(self, texts: list[str], *, task_type: Optional[str] = None) -> list[list[float]]:
         """Embed a sequence of text strings into float vectors.
 
         Must preserve input ordering and return exactly one vector per input text.
