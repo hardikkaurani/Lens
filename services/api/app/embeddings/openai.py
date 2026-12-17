@@ -163,7 +163,7 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
 
         raise EmbeddingProviderError("Embedding request failed after retries.")
 
-    async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+    async def embed_texts(self, texts: list[str], *, task_type: Optional[str] = None) -> list[list[float]]:
         """Embed a sequence of text strings, splitting into bounded batches."""
         if not texts:
             return []
@@ -177,7 +177,7 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
 
         return all_vectors
 
-    async def embed_text(self, text: str) -> list[float]:
+    async def embed_text(self, text: str, *, task_type: Optional[str] = None) -> list[float]:
         """Embed a single text string."""
         results = await self.embed_texts([text])
         if not results:
